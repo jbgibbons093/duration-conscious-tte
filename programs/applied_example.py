@@ -183,23 +183,18 @@ def clone_rows(df):
 def treatment_history(rows):
     """ever_on, t_on (consecutive GLP-1 RA months) and t_off (months since the last GLP-1 RA month), within clone.
 
-    An SGLT-2 inhibitor month ends the treated spell, and t_off keeps counting through it.
+    Every GLP-1 RA month is treated, with or without an SGLT-2 inhibitor, and t_off keeps counting through SGLT-2 inhibitor months.
     """
     rows = rows.sort_values(BY_CLONE+["t"]).copy()
-    glp1, sglt2 = rows["A"].to_numpy(dtype=np.int8), rows["A_sglt2"].to_numpy(dtype=np.int8)
+    glp1 = rows["A"].to_numpy(dtype=np.int8)
     keys = rows[BY_CLONE].to_numpy()
     first = np.ones(len(rows), dtype=bool)
     first[1:] = np.any(keys[1:] != keys[:-1], axis=1)
     on, off, ever = (np.zeros(len(rows), dtype=np.int32) for _ in range(3))
     for i in range(len(rows)):
-        if first[i]:
-            on[i], ever[i], off[i] = int(glp1[i] == 1 and sglt2[i] == 0), glp1[i], 0
-        elif sglt2[i] == 1:
-            ever[i] = max(ever[i-1], glp1[i])
-            off[i] = off[i-1]+1 if glp1[i] == 0 and ever[i-1] == 1 else 0
-        elif glp1[i] == 1:
-            on[i], ever[i] = on[i-1]+1, 1
-        else:
+        if glp1[i] == 1:
+            on[i], ever[i] = (1 if first[i] else on[i-1]+1), 1
+        elif not first[i]:
             ever[i] = ever[i-1]
             off[i] = off[i-1]+1 if ever[i] else 0
     rows["t_on"], rows["t_off"], rows["ever_on"] = on, off, ever
@@ -225,8 +220,8 @@ def choose_knot(durations):
 
 
 def choose_knots(rows):
-    """Median months on treatment, and median months since stopping among months off both drugs."""
-    stopped = (rows["t_off"] > 0) & (rows["ever_on"] == 1) & (rows["A"] == 0) & (rows["A_sglt2"] == 0)
+    """Median months on treatment, and median months since stopping."""
+    stopped = (rows["t_off"] > 0) & (rows["ever_on"] == 1) & (rows["A"] == 0)
     return dict(on=choose_knot(rows.loc[rows["t_on"] > 0, "t_on"]), wash=choose_knot(rows.loc[stopped, "t_off"]))
 
 
@@ -235,14 +230,14 @@ def choose_knots(rows):
 def structural_inputs(rows, knots):
     """Background design, basis and contrast equations for the structural fit.
 
-    The basis is treatment, the two splines, and the switch state (SGLT-2 inhibitor during or after GLP-1 RA use).
+    The basis is treatment, the two splines, and the switch state (SGLT-2 inhibitor alone after GLP-1 RA use).
     The contrast equations use the residualized strategy, alone and times OUD medication in the month.
     """
     post = (rows["t"] > GRACE).to_numpy()
     y = rows["Y"].to_numpy(dtype=float)
-    treated = ((rows["A"] == 1) & (rows["A_sglt2"] == 0)).to_numpy(dtype=float)
-    stopped = ((rows["A"] == 0) & (rows["A_sglt2"] == 0) & (rows["ever_on"] == 1) & (rows["t_off"] > 0)).to_numpy(dtype=float)
-    switch = ((rows["A_sglt2"] == 1) & (rows["ever_on"] == 1)).to_numpy(dtype=float)
+    treated = (rows["A"] == 1).to_numpy(dtype=float)
+    stopped = ((rows["A"] == 0) & (rows["ever_on"] == 1) & (rows["t_off"] > 0)).to_numpy(dtype=float)
+    switch = ((rows["A"] == 0) & (rows["A_sglt2"] == 1) & (rows["ever_on"] == 1)).to_numpy(dtype=float)
     on, wash = piecewise_basis(rows["t_on"], knots["on"]), piecewise_basis(rows["t_off"], knots["wash"])
     columns = [treated[:, None], treated[:, None]*on, stopped[:, None]*wash]
     # switch coefficient only if that state has a post-grace event
@@ -290,10 +285,9 @@ def analyze(source, knots=None):
 
 def support(rows, inputs):
     """Post-grace rows and events by treatment state."""
-    post, neither = inputs["post"], (rows["A"] == 0) & (rows["A_sglt2"] == 0)
-    states = dict(on_treatment=((rows["A"] == 1) & (rows["A_sglt2"] == 0)).to_numpy(),
-        washout=(neither & (rows["ever_on"] == 1) & (rows["t_off"] > 0)).to_numpy(), never_treated=inputs["untreated"],
-        switch=((rows["A_sglt2"] == 1) & (rows["ever_on"] == 1)).to_numpy())
+    post, stopped = inputs["post"], (rows["A"] == 0) & (rows["ever_on"] == 1)
+    states = dict(on_treatment=(rows["A"] == 1).to_numpy(), washout=(stopped & (rows["t_off"] > 0)).to_numpy(),
+        never_treated=inputs["untreated"], switch=(stopped & (rows["A_sglt2"] == 1)).to_numpy())
     y, w = inputs["outcome"], inputs["weights"]
     return {name: dict(rows=int((post & mask).sum()), events=int(y[post & mask].sum()), weighted_events=float(w[post & mask]@y[post & mask]))
         for name, mask in states.items()}
